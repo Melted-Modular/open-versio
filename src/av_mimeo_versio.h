@@ -8,7 +8,7 @@
 #include "versio_out.h"
 #include <numerus/color.h>
 
-// Mimeo Versio v5. Independent implementation of the public Mimeophon
+// Mimeo Versio v6. Independent implementation of the public Mimeophon
 // functional specification, not a copy of Make Noise's proprietary DSP.
 namespace versio
 {
@@ -17,6 +17,7 @@ struct av_mimeo_versio
 {
     static constexpr uint32_t FRAME_COUNT=frame_count;
     static constexpr bool BLOCK=false;
+    static constexpr bool CUSTOM_BOOT_LEDS=true;
     static constexpr numerus::color color0=numerus::color::black();
     static constexpr numerus::color color1=numerus::color::black();
     static constexpr numerus::color color2=numerus::color::black();
@@ -64,10 +65,42 @@ struct av_mimeo_versio
         }
         void clear(){pos=valid=0;}
     };
+    // Two overlapping, complementary windows read the history at 2x speed.
+    // Pitch shifting is restricted to the wet reverb path, never the main delay.
+    struct octave_shifter
+    {
+        static constexpr uint32_t capacity=4096,mask=capacity-1;
+        std::array<stereo,capacity> mem{};
+        uint32_t pos=0,valid=0,phase=0;
+        stereo lp{},outlp{};
+        stereo tick(stereo x)
+        {
+            constexpr uint32_t window=2048;
+            const uint32_t p=phase,q=(p+window/2)%window;
+            const float w=1.f-std::fabs(2.f*float(p)/float(window)-1.f);
+            const uint32_t da=32+window-p,db=32+window-q;
+            const uint32_t ia=(pos+capacity-da)&mask,ib=(pos+capacity-db)&mask;
+            stereo y{};
+            for(uint32_t c=0;c<2;c++)
+            {
+                lp[c]+=.24f*(x[c]-lp[c]);
+                mem[pos][c]=lp[c];
+                const float v=valid>window+32?lerp(mem[ib][c],mem[ia][c],w):0.f;
+                outlp[c]+=.32f*(v-outlp[c]);
+                y[c]=outlp[c];
+            }
+            pos=(pos+1)&mask;
+            if(valid<capacity)++valid;
+            phase=(phase+1)%window;
+            return y;
+        }
+        void clear(){pos=valid=phase=0;lp.fill(0.f);outlp.fill(0.f);}
+    };
     struct halo_network
     {
         static constexpr uint32_t capacity=5120;
         std::array<diffuser,8> ap{};
+        octave_shifter octave{};
         std::array<std::array<float,capacity>,8> lines{};
         std::array<float,8> lp{},phase{};
         uint32_t pos=0,valid=0;
@@ -86,7 +119,17 @@ struct av_mimeo_versio
             // Slow, sub-millisecond decorrelation prevents stationary ringing.
             // Fixed delay lengths and no pitch modulation of the main echoes.
             const float damp=.08f+.42f*color;
-            const float decay=.52f+.445f*a;
+            const float sh=unit((a-.30f)/.70f);
+            const float harmonic=sh*sh*(3.f-2.f*sh);
+            // Keep the combined regenerative paths conservative as shimmer rises.
+            const float decay=.60f+.34f*a-.16f*harmonic;
+            const stereo pitched=octave.tick({{
+                .63f*l+.37f*knee(out_next[0],.78f),
+                .63f*r+.37f*knee(out_next[1],.78f)
+            }});
+            const float shine=.65f*harmonic;
+            const float il=l+shine*knee(pitched[0],.82f);
+            const float ir=r+shine*knee(pitched[1],.82f);
             for(uint32_t i=0;i<8;i++)
             {
                 phase[i]+=speeds[i];if(phase[i]>=1.f)phase[i]-=1.f;
@@ -112,18 +155,19 @@ struct av_mimeo_versio
                         m[j+k]=u+w;m[j+k+stride]=u-w;
                     }
             float ol=0.f,orr=0.f;
-            const float inject=.70f-.25f*a;
+            const float inject=.78f-.22f*a;
             for(uint32_t i=0;i<8;i++)
             {
                 const float sl=(i&4)?-1.f:1.f,sr=(i&1)?-1.f:1.f;
-                lines[i][pos]=norm*(inject*(sl*l+sr*r)+decay*m[i]);
+                lines[i][pos]=norm*(inject*(sl*il+sr*ir)+decay*m[i]);
                 ol+=((i&2)?-1.f:1.f)*v[i];
                 orr+=(((i^(i>>1))&1)?-1.f:1.f)*v[i];
             }
             if(++pos==capacity)pos=0;
             if(valid<capacity)++valid;
-            const float level=norm*(.85f-.25f*a);
-            out_next={{.23f*smear_next[0]+level*ol,.23f*smear_next[1]+level*orr}};
+            const float level=norm*(.95f-.10f*a);
+            out_next={{knee(.25f*smear_next[0]+level*ol+.23f*harmonic*pitched[0],.88f),
+                       knee(.25f*smear_next[1]+level*orr+.23f*harmonic*pitched[1],.88f)}};
         }
         stereo tick(stereo x,float a,float color)
         {
@@ -142,6 +186,7 @@ struct av_mimeo_versio
         void clear()
         {
             for(auto& d:ap)d.clear();
+            octave.clear();
             pos=valid=0;lp.fill(0.f);
             for(uint32_t i=0;i<8;i++)phase[i]=float(i)*.125f;
             half=false;input_prev=out_prev=out_next=smear_prev=smear_next=smear={};
@@ -160,7 +205,8 @@ struct av_mimeo_versio
     };
     reader current{},next{};
     bool initialized=false,fading=false,alternating=false,alternate_reverse=false;
-    int previous_playback=-1,zone=0;
+    int previous_playback=-1,zone=0,led_step=-1;
+    uint32_t boot_frames=0;
     float fade=0.f,alternate_left=0.f;
     float mix_t=.5f,rep_t=0.f,halo_t=0.f,knee_t=.94f;
     float mix_v=.5f,rep_v=0.f,halo_v=0.f,knee_v=.94f;
@@ -286,8 +332,26 @@ struct av_mimeo_versio
         }
         if(alternating&&alternate_left<=0.f)
             alternate_left=std::max(sr*.025f,.5f*(target.d[0]+target.d[1]));
-        const auto led=zone_colors[zone];
-        return {led,led,led,led};
+        // Startup animation is display-only, and never resets on memory clear.
+        if(boot_frames<static_cast<uint32_t>(sr*3.f))
+        {
+            static constexpr std::array<numerus::color,4> palette={{
+                {145,42,255},{45,105,255},{24,220,181},{242,48,153}
+            }};
+            const uint32_t phase=(boot_frames/static_cast<uint32_t>(sr*.15f))%4;
+            boot_frames+=FRAME_COUNT;
+            return {palette[phase],palette[(phase+1)%4],palette[(phase+2)%4],palette[(phase+3)%4]};
+        }
+        // Physical progression through 29 stable, two-color patterns.
+        // Exact full colors match the centers of the eight actual zones.
+        const float led_pos=std::clamp((zpos-.5f)*4.f,0.f,28.f);
+        if(led_step<0)led_step=static_cast<int>(led_pos+.5f);
+        if(led_pos>float(led_step)+.60f||led_pos<float(led_step)-.60f)
+            led_step=std::clamp(static_cast<int>(led_pos+.5f),0,28);
+        const uint32_t base=static_cast<uint32_t>(led_step)/4U;
+        const uint32_t count=static_cast<uint32_t>(led_step)%4U;
+        const auto a=zone_colors[base],b=zone_colors[std::min(base+1U,7U)];
+        return {count>0?b:a,count>1?b:a,count>2?b:a,a};
     }
     stereo operator()(stereo in)
     {
@@ -326,7 +390,7 @@ struct av_mimeo_versio
         const float spread=halo_v*halo_v;
         const float reinject=.28f*spread;
         const float late=.12f*spread;
-        const float amount=halo_v*(.62f+.30f*halo_v);
+        const float amount=halo_v*(1.12f-.17f*halo_v);
         stereo out{};
         for(uint32_t c=0;c<2;c++)
         {

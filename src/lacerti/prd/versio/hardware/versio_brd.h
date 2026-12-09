@@ -473,10 +473,20 @@ namespace versio
 
 			const float boot = boot_of(fade);
 
+            if constexpr(requires { dsp_t::CUSTOM_BOOT_LEDS; })
+            {
+                rgb1=out.rgb1;
+                rgb2=out.rgb2;
+                rgb3=out.rgb3;
+                rgb4=out.rgb4;
+            }
+            else
+            {
 			rgb1 = numerus::color::lerp(boot, out.rgb1, dsp_t::color0);
 			rgb2 = numerus::color::lerp(boot, out.rgb2, dsp_t::color1);
 			rgb3 = numerus::color::lerp(boot, out.rgb3, dsp_t::color2);
 			rgb4 = numerus::color::lerp(boot, out.rgb4, dsp_t::color3);
+            }
 
 			dsp.finish();
 
