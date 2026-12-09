@@ -8,7 +8,7 @@
 #include "versio_out.h"
 #include <numerus/color.h>
 
-// Mimeo Versio v9. Independent implementation of the public Mimeophon
+// Mimeo Versio v10. Independent implementation of the public Mimeophon
 // functional specification, not a copy of Make Noise's proprietary DSP.
 namespace versio
 {
@@ -101,6 +101,7 @@ struct av_mimeo_versio
     {
         static constexpr uint32_t capacity=5120;
         std::array<diffuser,8> ap{};
+        std::array<diffuser,8> cloud_ap{};
         octave_shifter octave{};
         std::array<std::array<float,capacity>,8> lines{};
         std::array<float,8> lp{},phase{};
@@ -108,6 +109,7 @@ struct av_mimeo_versio
         bool half=false;
         stereo input_prev{},out_prev{},out_next{},smear_prev{},smear_next{},smear{};
         stereo presence_prev{},presence_next{},presence{};
+        stereo cloud_prev{},cloud_next{},cloud{},cloud_lp{};
         static constexpr std::array<uint32_t,8> lengths={{1709,2039,2381,2683,3121,3557,4001,4783}};
         static constexpr std::array<float,8> speeds={{.0000031f,.0000043f,.0000057f,.0000071f,.0000047f,.0000061f,.0000037f,.0000083f}};
         static constexpr std::array<float,8> depths={{7.f,13.f,9.f,17.f,11.f,19.f,14.f,21.f}};
@@ -120,16 +122,18 @@ struct av_mimeo_versio
             std::array<float,8> v{};
             // Slow, sub-millisecond decorrelation prevents stationary ringing.
             // Fixed delay lengths and no pitch modulation of the main echoes.
-            const float damp=.08f+.42f*color;
+            const float morph=unit((a-.42f)/.58f);
+            const float dissolve=morph*morph*(3.f-2.f*morph);
+            const float damp=lerp(.08f+.42f*color,.20f+.26f*color,dissolve);
             const float sh=unit((a-.30f)/.70f);
             const float harmonic=sh*sh*(3.f-2.f*sh);
             // Keep the combined regenerative paths conservative as shimmer rises.
-            const float decay=.60f+.375f*a-.035f*harmonic;
+            const float decay=lerp(.60f+.375f*a-.035f*harmonic,.975f,dissolve);
             const stereo pitched=octave.tick({{
-                .63f*l+.20f*knee(out_next[0],.78f),
-                .63f*r+.20f*knee(out_next[1],.78f)
+                .63f*l+lerp(.20f,.025f,dissolve)*knee(out_next[0],.78f),
+                .63f*r+lerp(.20f,.025f,dissolve)*knee(out_next[1],.78f)
             }});
-            const float shine=.42f*harmonic;
+            const float shine=.42f*harmonic*(1.f-.65f*dissolve);
             const float il=l+shine*knee(pitched[0],.82f);
             const float ir=r+shine*knee(pitched[1],.82f);
             for(uint32_t i=0;i<8;i++)
@@ -157,11 +161,12 @@ struct av_mimeo_versio
                         m[j+k]=u+w;m[j+k+stride]=u-w;
                     }
             float ol=0.f,orr=0.f,ml=0.f,mr=0.f;
-            const float inject=.78f-.22f*a;
+            const float inject=(.78f-.22f*a)*(1.f-.54f*dissolve);
             for(uint32_t i=0;i<8;i++)
             {
                 const float sl=(i&4)?-1.f:1.f,sr=(i&1)?-1.f:1.f;
-                lines[i][pos]=norm*(inject*(sl*il+sr*ir)+decay*m[i]);
+                const float f=norm*(inject*(sl*il+sr*ir)+decay*m[i]);
+                lines[i][pos]=lerp(f,knee(f,.82f),dissolve);
                 ml+=sl*v[i];mr+=sr*v[i];
                 ol+=((i&2)?-1.f:1.f)*v[i];
                 orr+=(((i^(i>>1))&1)?-1.f:1.f)*v[i];
@@ -180,6 +185,16 @@ struct av_mimeo_versio
                 .34f*smear_next[0]+norm*(.80f*ml+.60f*ol)+.75f*shimmer_monitor*pitched[0],
                 .34f*smear_next[1]+norm*(.80f*mr+.60f*orr)+.75f*shimmer_monitor*pitched[1]
             }};
+            // Late field only: no direct or early reflection taps. Further
+            // stereo allpasses spread individual echoes over time; the lowpass
+            // rounds transients without feeding this monitor back into the tank.
+            const float cl=norm*(.80f*ml+.60f*ol);
+            const float cr=norm*(.80f*mr+.60f*orr);
+            const float dl=cloud_ap[3].tick(cloud_ap[2].tick(cloud_ap[1].tick(cloud_ap[0].tick(cl,263),421),677),947);
+            const float dr=cloud_ap[7].tick(cloud_ap[6].tick(cloud_ap[5].tick(cloud_ap[4].tick(cr,311),487),743),997);
+            cloud_lp[0]+=.16f*(dl-cloud_lp[0]);
+            cloud_lp[1]+=.16f*(dr-cloud_lp[1]);
+            cloud_next={{cloud_lp[0],cloud_lp[1]}};
         }
         stereo tick(stereo x,float a,float color)
         {
@@ -187,6 +202,7 @@ struct av_mimeo_versio
             if(!half)
             {
                 input_prev=x;half=true;
+                cloud={{lerp(cloud_prev[0],cloud_next[0],.5f),lerp(cloud_prev[1],cloud_next[1],.5f)}};
                 presence={{lerp(presence_prev[0],presence_next[0],.5f),lerp(presence_prev[1],presence_next[1],.5f)}};
                 smear={{lerp(smear_prev[0],smear_next[0],.5f),lerp(smear_prev[1],smear_next[1],.5f)}};
                 return {{lerp(out_prev[0],out_next[0],.5f),lerp(out_prev[1],out_next[1],.5f)}};
@@ -194,17 +210,20 @@ struct av_mimeo_versio
             half=false;
             out_prev=out_next;smear_prev=smear_next;smear=smear_prev;
             presence_prev=presence_next;presence=presence_prev;
+            cloud_prev=cloud_next;cloud=cloud_prev;
             tank({{.5f*(x[0]+input_prev[0]),.5f*(x[1]+input_prev[1])}},a,color);
             return out_prev;
         }
         void clear()
         {
             for(auto& d:ap)d.clear();
+            for(auto& d:cloud_ap)d.clear();
             octave.clear();
             pos=valid=0;lp.fill(0.f);
             for(uint32_t i=0;i<8;i++)phase[i]=float(i)*.125f;
             half=false;input_prev=out_prev=out_next=smear_prev=smear_next=smear={};
             presence_prev=presence_next=presence={};
+            cloud_prev=cloud_next=cloud=cloud_lp={};
         }
     };
     halo_network* halo=nullptr;
@@ -475,6 +494,8 @@ struct av_mimeo_versio
         // gain is outside all feedback loops and soft-limited before mixing.
         const float amount=halo_v*(2.f-halo_v);
         const float wet_gain=2.8f;
+        const float morph=unit((halo_v-.42f)/.58f);
+        const float dissolve=morph*morph*(3.f-2.f*morph);
         stereo out{};
         for(uint32_t c=0;c<2;c++)
         {
@@ -489,7 +510,8 @@ struct av_mimeo_versio
             const float clean=knee(x,.94f);
             const float w=warm_v,e=extreme_v;
             if(!frozen)history[write][c]=std::clamp(clean*(1.f-w-e)+w*warm+e*extreme,-.96f,.96f);
-            const float audible_halo=knee(wet_gain*halo->presence[c],.84f);
+            const float late_cloud=3.8f*halo->cloud[c];
+            const float audible_halo=knee(lerp(wet_gain*halo->presence[c],late_cloud,dissolve),.84f);
             const float effected=lerp(colored[c],audible_halo,amount);
             out[c]=std::clamp(lerp(in[c],effected,mix_v),-.99999f,.99999f);
         }
