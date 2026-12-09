@@ -33,5 +33,6 @@ namespace versio
 		float meter_inpr = 0.0f;
 		float meter_outl = 0.0f;
 		float meter_outr = 0.0f;
+		bool freeze_toggle = false; // confirmed short double press
 	};
 } // namespace versio

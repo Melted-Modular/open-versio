@@ -8,7 +8,7 @@
 #include "versio_out.h"
 #include <numerus/color.h>
 
-// Mimeo Versio v8. Independent implementation of the public Mimeophon
+// Mimeo Versio v9. Independent implementation of the public Mimeophon
 // functional specification, not a copy of Make Noise's proprietary DSP.
 namespace versio
 {
@@ -18,6 +18,7 @@ struct av_mimeo_versio
     static constexpr uint32_t FRAME_COUNT=frame_count;
     static constexpr bool BLOCK=false;
     static constexpr bool CUSTOM_BOOT_LEDS=true;
+    static constexpr bool CUSTOM_FREEZE_TAP=true;
     static constexpr numerus::color color0=numerus::color::black();
     static constexpr numerus::color color1=numerus::color::black();
     static constexpr numerus::color color2=numerus::color::black();
@@ -209,11 +210,15 @@ struct av_mimeo_versio
     halo_network* halo=nullptr;
     stereo* history=nullptr;
     uint32_t size=0,write=0,valid=0;
+    uint32_t hold_anchor=0,hold_valid=0;
+    bool frozen=false;
+    float hold_mix=0.f,hold_step=0.f,hold_led=0.f;
     float sr=96000.f,maxdelay=1.f,alpha=0.f,fade_step=0.f;
     volatile bool clear_requested=false;
     struct reader
     {
         stereo d{{128.f,128.f}},goal{{128.f,128.f}},phase{{0.f,0.f}};
+        stereo hold_phase{};
         int zone=-1;
         bool reverse=false,sync=false;
     };
@@ -240,12 +245,14 @@ struct av_mimeo_versio
         maxdelay=static_cast<float>(size-4);
         alpha=1.f/(.012f*sr);
         fade_step=1.f/(.012f*sr);
+        hold_step=1.f/(.008f*sr);
         clear_requested=true;
     }
     void clear_memory(){clear_requested=true;}
     void reset()
     {
         write=valid=0;
+        frozen=false;hold_mix=hold_led=0.f;hold_anchor=hold_valid=0;
         low.fill(0.f);dc.fill(0.f);prev.fill(0.f);
         if(halo)halo->clear();
         initialized=fading=false;fade=0.f;
@@ -260,6 +267,33 @@ struct av_mimeo_versio
         const uint32_t a=write>=whole?write-whole:size-(whole-write);
         const uint32_t b=a==0?size-1:a-1;
         return lerp(history[a][ch],history[b][ch],delay-static_cast<float>(whole));
+    }
+    // Read the immutable recording from the captured write head. All zones
+    // share the recording; each reader loops the selected recent interval.
+    float held_tap(float delay,uint32_t ch) const
+    {
+        if(hold_valid<12)return 0.f;
+        delay=std::clamp(delay,1.f,float(hold_valid-2));
+        const uint32_t whole=uint32_t(delay);
+        const uint32_t a=hold_anchor>=whole?hold_anchor-whole:size-(whole-hold_anchor);
+        const uint32_t b=a==0?size-1:a-1;
+        return lerp(history[a][ch],history[b][ch],delay-float(whole));
+    }
+    float held_read(reader& h,uint32_t ch)
+    {
+        if(hold_valid<16)return 0.f;
+        const float len=std::clamp(h.d[ch],8.f,float(hold_valid-8)*.88f);
+        const float overlap=std::min(len*.10f,sr*.008f);
+        float p=h.hold_phase[ch];
+        const float n=p*len;
+        const float w=std::min(1.f,n/std::max(1.f,overlap));
+        // Crossfade the continuation of the previous cycle into the start.
+        const float d=h.reverse?4.f+n:len+overlap+4.f-n;
+        const float old=h.reverse?len+4.f+n:overlap+4.f-n;
+        const float y=w<1.f?lerp(held_tap(old,ch),held_tap(d,ch),w):held_tap(d,ch);
+        p+=1.f/len;if(p>=1.f)p-=1.f;
+        h.hold_phase[ch]=p;
+        return y;
     }
     float read(reader& h,uint32_t ch)
     {
@@ -304,6 +338,15 @@ struct av_mimeo_versio
     versio_out control(const versio_inp& ctl)
     {
         if(clear_requested){clear_requested=false;reset();}
+        if(ctl.freeze_toggle)
+        {
+            frozen=!frozen;
+            if(frozen)
+            {
+                hold_anchor=write;hold_valid=valid;
+                current.hold_phase.fill(.10f);next.hold_phase.fill(.10f);
+            }
+        }
         const float zpos=unit(ctl.k3)*8.f;
         const int candidate=std::min(7,static_cast<int>(zpos));
         if(!initialized || (candidate>zone && zpos>float(zone+1)+.035f)
@@ -367,7 +410,18 @@ struct av_mimeo_versio
         const uint32_t base=static_cast<uint32_t>(led_step)/4U;
         const uint32_t count=static_cast<uint32_t>(led_step)%4U;
         const auto a=zone_colors[base],b=zone_colors[std::min<uint32_t>(base+1U,7U)];
-        return {count>0?b:a,count>1?b:a,count>2?b:a,a};
+        // Soft breathing indication; the zone colors and ordering remain.
+        float brightness=1.f;
+        if(frozen)
+        {
+            hold_led+=float(FRAME_COUNT)/(sr*1.35f);
+            if(hold_led>=1.f)hold_led-=1.f;
+            const float tri=1.f-std::fabs(2.f*hold_led-1.f);
+            brightness=.30f+.70f*tri*tri*(3.f-2.f*tri);
+        }
+        else hold_led=0.f;
+        return {(count>0?b:a)*brightness,(count>1?b:a)*brightness,
+                (count>2?b:a)*brightness,a*brightness};
     }
     stereo operator()(stereo in)
     {
@@ -378,11 +432,19 @@ struct av_mimeo_versio
         warm_v+=alpha*(warm_t-warm_v);
         extreme_v+=alpha*(extreme_t-extreme_v);
         lpcoef+=alpha*(lpcoef_t-lpcoef);
+        hold_mix=std::clamp(hold_mix+(frozen?hold_step:-hold_step),0.f,1.f);
         stereo wet{};
         for(uint32_t c=0;c<2;c++)
         {
-            const float a=read(current,c);
-            wet[c]=fading?lerp(a,read(next,c),fade):a;
+            float a=read(current,c);
+            if(hold_mix>0.f)a=lerp(a,held_read(current,c),hold_mix);
+            if(fading)
+            {
+                float b=read(next,c);
+                if(hold_mix>0.f)b=lerp(b,held_read(next,c),hold_mix);
+                a=lerp(a,b,fade);
+            }
+            wet[c]=a;
         }
         if(fading)
         {
@@ -426,13 +488,16 @@ struct av_mimeo_versio
             const float extreme=knee(2.10f*in[c]+fb*loop,.18f);
             const float clean=knee(x,.94f);
             const float w=warm_v,e=extreme_v;
-            history[write][c]=std::clamp(clean*(1.f-w-e)+w*warm+e*extreme,-.96f,.96f);
+            if(!frozen)history[write][c]=std::clamp(clean*(1.f-w-e)+w*warm+e*extreme,-.96f,.96f);
             const float audible_halo=knee(wet_gain*halo->presence[c],.84f);
             const float effected=lerp(colored[c],audible_halo,amount);
             out[c]=std::clamp(lerp(in[c],effected,mix_v),-.99999f,.99999f);
         }
-        if(++write==size)write=0;
-        if(valid<size)++valid;
+        if(!frozen)
+        {
+            if(++write==size)write=0;
+            if(valid<size)++valid;
+        }
         if(alternating)
         {
             alternate_left-=1.f;

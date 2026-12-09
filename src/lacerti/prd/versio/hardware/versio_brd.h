@@ -163,6 +163,9 @@ namespace versio
 		int32_t tempo_held = 0;
 		bool	jack_prev  = false;
 		bool	btn_prev   = false;
+        uint32_t gesture_frame=0,first_press=0,last_manual=0;
+        bool tap_pending=false,double_pending=false,manual_armed=false;
+
 
 		versio_brd()
 		{
@@ -252,7 +255,52 @@ namespace versio
 			const bool tac_trig = hui.tac[0].pressed();
 			const bool jac_trig = hui.tac[1].pressed();
 
-			tap_tempo.tick(hui.tac[0], hui.tac[1]);
+            bool freeze_toggle=false;
+            if constexpr(requires { dsp_t::CUSTOM_FREEZE_TAP; })
+            {
+                gesture_frame+=FRAME_COUNT;
+                constexpr uint32_t double_window=frame_rate/5U; // 200 ms
+                auto manual=hui.tac[0];
+                manual.last_value=manual.value; // suppress raw press
+                if(manual.held_reached(1))
+                {
+                    tap_pending=double_pending=manual_armed=false;
+                }
+                else
+                {
+                    // Commit a single short tap only after the double-click
+                    // window. Its original press timestamp is retained.
+                    if(tap_pending && !double_pending && !btn_prev &&
+                       gesture_frame-first_press>double_window)
+                    {
+                        const uint32_t gap=first_press-last_manual;
+                        manual.value=true;manual.last_value=false;
+                        manual.tap_time=manual_armed && gap<=4U*frame_rate
+                            ? int32_t(uint64_t(gap)*tim_t::get_hz()/frame_rate):0;
+                        last_manual=first_press;manual_armed=true;
+                        tap_pending=false;
+                    }
+                    if(hui.tac[0].pressed())
+                    {
+                        if(tap_pending && gesture_frame-first_press<=double_window)
+                            double_pending=true;
+                        else
+                        {
+                            first_press=gesture_frame;tap_pending=true;
+                            double_pending=false;
+                        }
+                    }
+                    if(hui.tac[0].released() && double_pending)
+                    {
+                        freeze_toggle=true;
+                        tap_pending=double_pending=false;
+                        manual_armed=false;
+                        tap_tempo.tap_armed=false;
+                    }
+                }
+                tap_tempo.tick(manual,hui.tac[1]);
+            }
+            else tap_tempo.tick(hui.tac[0],hui.tac[1]);
 
 			if(hui.tac[0].held_reached(TAP_CLEAR_HOLDS))
 			{
@@ -300,6 +348,7 @@ namespace versio
 				meter_out[1],
 			};
 
+			ctl.freeze_toggle=freeze_toggle;
 			last_hit_state = tac_trig || jac_trig;
 		}
 
