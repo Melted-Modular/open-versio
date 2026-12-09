@@ -56,7 +56,7 @@ struct av_mimeo_versio {
         float ceiling=c.character==0?.78f:(c.character==1?.94f:1.08f);
         feedback=norm(c.repeats)*ceiling;
         reverse=c.playback==0;alternate=c.playback==2;freeze=c.freeze;
-        auto led=numerus::color::blend(t,palette[zi],palette[zn]);
+        auto led=numerus::color::blend(static_cast<uint8_t>(t * 255.0f),palette[zi],palette[zn]);
         return {led,led,led,led};
     }
     stereo operator()(stereo in){
