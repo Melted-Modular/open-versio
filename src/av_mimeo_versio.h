@@ -25,8 +25,8 @@ struct av_mimeo_versio
     using stereo=std::array<float,2>;
     using ctl_t=versio_inp;
     static constexpr std::array<numerus::color,8> zone_colors={{
-        {232,75,60},{241,139,54},{230,212,72},{131,198,91},
-        {40,189,160},{50,152,212},{104,107,216},{189,101,201}
+        {255,0,0},{255,78,0},{255,220,0},{0,255,12},
+        {0,255,180},{0,85,255},{75,0,255},{225,0,255}
     }};
     static constexpr std::array<float,8> lo={{
         .001275f,.0204f,.0816f,.1632f,.3264f,.6528f,1.3056f,2.6112f
@@ -352,7 +352,7 @@ struct av_mimeo_versio
         if(boot_frames<static_cast<uint32_t>(sr*3.f))
         {
             static constexpr std::array<numerus::color,4> palette={{
-                {145,42,255},{45,105,255},{24,220,181},{242,48,153}
+                {150,0,255},{0,90,255},{0,255,185},{255,0,145}
             }};
             const uint32_t phase=(boot_frames/static_cast<uint32_t>(sr*.15f))%4;
             boot_frames+=FRAME_COUNT;
