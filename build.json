@@ -102,9 +102,9 @@
   },
   "firmwares": [
     {
-      "name": "example",
+      "name": "mimeo_versio",
       "sources": [
-        "src/open_versio_main.cpp"
+        "src/frm_av_mimeo_versio.cpp"
       ]
     }
   ]
