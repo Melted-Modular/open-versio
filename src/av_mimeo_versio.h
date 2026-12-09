@@ -422,8 +422,8 @@ struct av_mimeo_versio
             // Stronger character comes from the write stage, with a bounded
             // nonlinear transfer. Returning REPEATS to zero stops regeneration.
             const float x=in[c]+fb*loop;
-            const float warm=knee(1.45f*x,.52f)/1.20f;
-            const float extreme=knee(2.15f*x,.24f);
+            const float warm=knee(1.30f*in[c]+fb*loop,.48f);
+            const float extreme=knee(2.10f*in[c]+fb*loop,.18f);
             const float clean=knee(x,.94f);
             const float w=warm_v,e=extreme_v;
             history[write][c]=std::clamp(clean*(1.f-w-e)+w*warm+e*extreme,-.96f,.96f);
