@@ -41,6 +41,10 @@ struct av_mimeo_versio
     static constexpr std::array<float,8> zone_seconds={{
         .007f,.021f,.053f,.138f,.340f,.840f,1.700f,3.450f
     }};
+    // Tap-tempo multipliers: short zones divide the beat; long zones extend it.
+    static constexpr std::array<float,8> tempo_ratios={{
+        .125f,.25f,.5f,1.0f,1.5f,2.0f,3.0f,4.0f
+    }};
 
     // Four parallel feedback combs followed by two all-pass stages per side.
     // These are deliberately much longer than the previous tiny diffuser taps.
@@ -56,7 +60,7 @@ struct av_mimeo_versio
         static constexpr std::array<uint32_t,2> ap_len={{331U,479U}};
         float process(float x,float amount)
         {
-            const float fb=.62f+amount*.30f;
+            const float fb=.48f+amount*.24f;
             float sum=0.0f;
             for(uint32_t n=0;n<4U;++n)
             {
@@ -66,7 +70,7 @@ struct av_mimeo_versio
                 sum+=y*.25f;
             }
             float y=sum;
-            const float g=.48f+amount*.12f;
+            const float g=.32f+amount*.10f;
             for(uint32_t n=0;n<2U;++n)
             {
                 const float z=allpass[n][ai[n]];
@@ -92,6 +96,8 @@ struct av_mimeo_versio
     float zone_fade=1.0f,rate_phase=0.0f,rate_ratio=1.0f;
     float mix_value=.5f,repeats_value=.25f,feedback=.35f;
     float color_value=.5f,halo_value=0.0f,skew_value=.5f;
+    float mix_target=.5f,repeats_target=.25f,color_target=.5f;
+    float halo_target=0.0f,skew_target=.5f,rate_target=1.0f;
     float tone_l=0.0f,tone_r=0.0f;
     float drive_value=1.0f;
     int32_t character_state=1;
@@ -151,8 +157,12 @@ struct av_mimeo_versio
         const uint32_t led_zone=static_cast<uint32_t>(std::min(7.0f,zp+.5f));
         float new_delay=zone_seconds[zi]+(zone_seconds[zn]-zone_seconds[zi])*(zp-static_cast<float>(zi));
         if(ctl.tempo_fps>0)
-            new_delay=std::clamp(static_cast<float>(ctl.tempo_fps)/sample_rate,
-                                 zone_seconds[zi]*.5f,zone_seconds[zi]*2.0f);
+        {
+            // tempo_fps is the tapped beat period in audio frames. ZONE selects
+            // a musical division/multiple, rather than clamping the beat to a
+            // narrow time window that made tap tempo appear ineffective.
+            new_delay=static_cast<float>(ctl.tempo_fps)*tempo_ratios[led_zone];
+        }
         new_delay=std::clamp(new_delay*sample_rate,2.0f,static_cast<float>(size-4U));
         if(std::fabs(new_delay-target_delay)>1.0f)
         {
@@ -162,18 +172,18 @@ struct av_mimeo_versio
             rate_phase=0.0f;
         }
 
-        mix_value=clamp01(ctl.mix);
-        repeats_value=clamp01(ctl.repeats);
-        color_value=clamp01(ctl.color);
-        halo_value=clamp01(ctl.halo);
-        skew_value=clamp01(ctl.skew);
-        // RATE is intentionally a restrained tape-speed control; ZONE itself never repitches.
-        rate_ratio=std::exp2((clamp01(ctl.rate)-.5f)*.65f);
+        mix_target=clamp01(ctl.mix);
+        repeats_target=clamp01(ctl.repeats);
+        color_target=clamp01(ctl.color);
+        halo_target=clamp01(ctl.halo);
+        skew_target=clamp01(ctl.skew);
+        // Left is slower, centre is nominal, right is faster.
+        rate_target=std::exp2((.5f-clamp01(ctl.rate))*.65f);
 
         character_state=ctl.character<0?0:(ctl.character>2?2:static_cast<int32_t>(ctl.character));
-        if(character_state==0) { feedback=.12f+repeats_value*.76f; drive_value=1.0f; }
-        else if(character_state==1) { feedback=.16f+repeats_value*.79f; drive_value=1.65f; }
-        else { feedback=.20f+repeats_value*.79f; drive_value=2.7f; }
+        if(character_state==0) { feedback=.08f+repeats_target*.62f; drive_value=1.0f; }
+        else if(character_state==1) { feedback=.10f+repeats_target*.66f; drive_value=1.25f; }
+        else { feedback=.12f+repeats_target*.70f; drive_value=1.8f; }
 
         reverse_state=ctl.playback==0;
         alternate_state=ctl.playback==2;
@@ -189,7 +199,16 @@ struct av_mimeo_versio
     {
         if(buffer==nullptr || size<8U) return in;
         const float max_delay=static_cast<float>(size-4U);
-        const float skew=(skew_value-.5f)*.020f*sample_rate;
+        // Smooth continuous controls over a few milliseconds to avoid zipper
+        // noise and transient overloads while keeping the panel responsive.
+        const float smooth=std::min(1.0f,1.0f/(sample_rate*.006f));
+        mix_value+=(mix_target-mix_value)*smooth;
+        repeats_value+=(repeats_target-repeats_value)*smooth;
+        color_value+=(color_target-color_value)*smooth;
+        halo_value+=(halo_target-halo_value)*smooth;
+        skew_value+=(skew_target-skew_value)*smooth;
+        rate_ratio+=(rate_target-rate_ratio)*smooth;
+        const float skew=(skew_value-.5f)*.012f*sample_rate;
         const bool reverse=alternate_state?alternate_reverse:reverse_state;
 
         if(zone_fade<1.0f)
