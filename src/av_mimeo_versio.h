@@ -170,7 +170,7 @@ struct av_mimeo_versio
         // RATE is intentionally a restrained tape-speed control; ZONE itself never repitches.
         rate_ratio=std::exp2((clamp01(ctl.rate)-.5f)*.65f);
 
-        character_state=std::clamp(ctl.character,0,2);
+        character_state=ctl.character<0?0:(ctl.character>2?2:static_cast<int32_t>(ctl.character));
         if(character_state==0) { feedback=.12f+repeats_value*.76f; drive_value=1.0f; }
         else if(character_state==1) { feedback=.16f+repeats_value*.79f; drive_value=1.65f; }
         else { feedback=.20f+repeats_value*.79f; drive_value=2.7f; }
