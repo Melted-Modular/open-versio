@@ -43,7 +43,8 @@ struct av_mimeo_versio {
     static float clip(float x){return x/(1.f+(x<0?-x:x));}
     stereo read(float frames,bool rev,uint32_t skew) const {
         float p=static_cast<float>(write)+(rev?frames:-frames)-static_cast<float>(skew);
-        while(p<0)p+=size; while(p>=size)p-=size;
+        while(p<0) p+=size;
+        while(p>=size) p-=size;
         uint32_t a=static_cast<uint32_t>(p),b=rev?(a+size-1U)%size:(a+1U)%size;
         float f=p-static_cast<float>(a);
         return {buffer[a][0]+(buffer[b][0]-buffer[a][0])*f,buffer[a][1]+(buffer[b][1]-buffer[a][1])*f};
