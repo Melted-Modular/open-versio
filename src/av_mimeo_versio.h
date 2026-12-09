@@ -350,7 +350,7 @@ struct av_mimeo_versio
             led_step=std::clamp(static_cast<int>(led_pos+.5f),0,28);
         const uint32_t base=static_cast<uint32_t>(led_step)/4U;
         const uint32_t count=static_cast<uint32_t>(led_step)%4U;
-        const auto a=zone_colors[base],b=zone_colors[std::min(base+1U,7U)];
+        const auto a=zone_colors[base],b=zone_colors[std::min<uint32_t>(base+1U,7U)];
         return {count>0?b:a,count>1?b:a,count>2?b:a,a};
     }
     stereo operator()(stereo in)
