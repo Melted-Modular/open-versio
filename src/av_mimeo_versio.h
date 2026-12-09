@@ -3,6 +3,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <new>
 #include "versio_inp.h"
 #include "versio_out.h"
 #include <numerus/color.h>
@@ -122,7 +123,8 @@ struct av_mimeo_versio
         // 33.0 MB at 96kHz, within the board's documented 64 MiB SDRAM.
         size=static_cast<uint32_t>(43.f*sr)+16;
         alloc->alloc_array_init(size,&history,"mimeo_nested_history");
-        alloc->alloc_array_init(1,&halo,"mimeo_halo_fdn");
+        alloc->alloc(&halo,"mimeo_halo_fdn");
+        ::new (static_cast<void*>(halo)) halo_network;
         maxdelay=static_cast<float>(size-4);
         alpha=1.f/(.012f*sr);
         fade_step=1.f/(.012f*sr);
