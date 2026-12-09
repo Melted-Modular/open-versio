@@ -8,7 +8,7 @@
 #include "versio_out.h"
 #include <numerus/color.h>
 
-// Mimeo Versio v7. Independent implementation of the public Mimeophon
+// Mimeo Versio v8. Independent implementation of the public Mimeophon
 // functional specification, not a copy of Make Noise's proprietary DSP.
 namespace versio
 {
@@ -123,12 +123,12 @@ struct av_mimeo_versio
             const float sh=unit((a-.30f)/.70f);
             const float harmonic=sh*sh*(3.f-2.f*sh);
             // Keep the combined regenerative paths conservative as shimmer rises.
-            const float decay=.60f+.34f*a-.16f*harmonic;
+            const float decay=.60f+.375f*a-.035f*harmonic;
             const stereo pitched=octave.tick({{
-                .63f*l+.37f*knee(out_next[0],.78f),
-                .63f*r+.37f*knee(out_next[1],.78f)
+                .63f*l+.20f*knee(out_next[0],.78f),
+                .63f*r+.20f*knee(out_next[1],.78f)
             }});
-            const float shine=.65f*harmonic;
+            const float shine=.42f*harmonic;
             const float il=l+shine*knee(pitched[0],.82f);
             const float ir=r+shine*knee(pitched[1],.82f);
             for(uint32_t i=0;i<8;i++)
@@ -222,8 +222,9 @@ struct av_mimeo_versio
     int previous_playback=-1,zone=0,led_step=-1;
     uint32_t boot_frames=0;
     float fade=0.f,alternate_left=0.f;
-    float mix_t=.5f,rep_t=0.f,halo_t=0.f,knee_t=.94f;
-    float mix_v=.5f,rep_v=0.f,halo_v=0.f,knee_v=.94f;
+    float mix_t=.5f,rep_t=0.f,halo_t=0.f;
+    float warm_t=0.f,extreme_t=0.f,warm_v=0.f,extreme_v=0.f;
+    float mix_v=.5f,rep_v=0.f,halo_v=0.f;
     float lpcoef_t=.5f,lpcoef=.5f;
     stereo low{{0.f,0.f}},dc{{0.f,0.f}},prev{{0.f,0.f}};
     template<class alloc_t>
@@ -308,7 +309,8 @@ struct av_mimeo_versio
         if(!initialized || (candidate>zone && zpos>float(zone+1)+.035f)
                         || (candidate<zone && zpos<float(zone)-.035f))zone=candidate;
         mix_t=unit(ctl.k1);rep_t=unit(ctl.k2);halo_t=unit(ctl.k5);
-        knee_t=ctl.sw2==0?.94f:(ctl.sw2==1?.72f:.48f);
+        warm_t=ctl.sw2==1?1.f:0.f;
+        extreme_t=ctl.sw2==2?1.f:0.f;
         const float fc=180.f*std::exp2(unit(ctl.k6)*7.55f);
         lpcoef_t=1.f-std::exp(-6.2831853f*fc/sr);
         const float rate=unit(ctl.k4),skew=(unit(ctl.k7)-.5f)*.60f;
@@ -373,7 +375,8 @@ struct av_mimeo_versio
         mix_v+=alpha*(mix_t-mix_v);
         rep_v+=alpha*(rep_t-rep_v);
         halo_v+=alpha*(halo_t-halo_v);
-        knee_v+=alpha*(knee_t-knee_v);
+        warm_v+=alpha*(warm_t-warm_v);
+        extreme_v+=alpha*(extreme_t-extreme_v);
         lpcoef+=alpha*(lpcoef_t-lpcoef);
         stereo wet{};
         for(uint32_t c=0;c<2;c++)
@@ -386,9 +389,11 @@ struct av_mimeo_versio
             fade+=fade_step;
             if(fade>=1.f){current=next;fading=false;fade=0.f;}
         }
-        // Cumulative COLOR; the loop is stable in all switch positions.
-        // REPEATS at minimum is a single echo, at maximum near-infinite.
-        const float fb=.997f*rep_v*(2.f-rep_v);
+        // CLEAN preserves the V7 curve. WARM is compressive. EXTREME
+        // deliberately crosses unity in the upper range of REPEATS.
+        const float base=.997f*rep_v*(2.f-rep_v);
+        const float regen=unit((rep_v-.52f)/.48f);
+        const float fb=base+extreme_v*(.50f*regen*regen);
         stereo colored{};
         for(uint32_t c=0;c<2;c++)
         {
@@ -414,7 +419,14 @@ struct av_mimeo_versio
             const float early=knee(halo->smear[c],.88f);
             const float tail=knee(diffuse[c],.88f);
             const float loop=(1.f-reinject-late)*colored[c]+reinject*early+late*tail;
-            history[write][c]=knee(in[c]+fb*loop,knee_v);
+            // Stronger character comes from the write stage, with a bounded
+            // nonlinear transfer. Returning REPEATS to zero stops regeneration.
+            const float x=in[c]+fb*loop;
+            const float warm=knee(1.45f*x,.52f)/1.20f;
+            const float extreme=knee(2.15f*x,.24f);
+            const float clean=knee(x,.94f);
+            const float w=warm_v,e=extreme_v;
+            history[write][c]=std::clamp(clean*(1.f-w-e)+w*warm+e*extreme,-.96f,.96f);
             const float audible_halo=knee(wet_gain*halo->presence[c],.84f);
             const float effected=lerp(colored[c],audible_halo,amount);
             out[c]=std::clamp(lerp(in[c],effected,mix_v),-.99999f,.99999f);
