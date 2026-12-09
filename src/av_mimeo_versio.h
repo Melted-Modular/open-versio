@@ -46,14 +46,14 @@ struct av_mimeo_versio
     // These are deliberately much longer than the previous tiny diffuser taps.
     struct reverb_channel
     {
-        static constexpr uint32_t comb_size=4608U;
-        static constexpr uint32_t ap_size=1200U;
+        static constexpr uint32_t comb_size=2048U;
+        static constexpr uint32_t ap_size=512U;
         std::array<std::array<float,comb_size>,4> comb{};
         std::array<std::array<float,ap_size>,2> allpass{};
         std::array<uint32_t,4> ci{};
         std::array<uint32_t,2> ai{};
-        static constexpr std::array<uint32_t,4> comb_len={{2797U,3163U,3571U,4127U}};
-        static constexpr std::array<uint32_t,2> ap_len={{431U,631U}};
+        static constexpr std::array<uint32_t,4> comb_len={{1301U,1423U,1559U,1789U}};
+        static constexpr std::array<uint32_t,2> ap_len={{331U,479U}};
         float process(float x,float amount)
         {
             const float fb=.62f+amount*.30f;
