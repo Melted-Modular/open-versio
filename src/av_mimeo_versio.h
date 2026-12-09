@@ -8,7 +8,7 @@
 #include "versio_out.h"
 #include <numerus/color.h>
 
-// Mimeo Versio v6. Independent implementation of the public Mimeophon
+// Mimeo Versio v7. Independent implementation of the public Mimeophon
 // functional specification, not a copy of Make Noise's proprietary DSP.
 namespace versio
 {
@@ -106,6 +106,7 @@ struct av_mimeo_versio
         uint32_t pos=0,valid=0;
         bool half=false;
         stereo input_prev{},out_prev{},out_next{},smear_prev{},smear_next{},smear{};
+        stereo presence_prev{},presence_next{},presence{};
         static constexpr std::array<uint32_t,8> lengths={{1709,2039,2381,2683,3121,3557,4001,4783}};
         static constexpr std::array<float,8> speeds={{.0000031f,.0000043f,.0000057f,.0000071f,.0000047f,.0000061f,.0000037f,.0000083f}};
         static constexpr std::array<float,8> depths={{7.f,13.f,9.f,17.f,11.f,19.f,14.f,21.f}};
@@ -154,12 +155,13 @@ struct av_mimeo_versio
                         const float u=m[j+k],w=m[j+k+stride];
                         m[j+k]=u+w;m[j+k+stride]=u-w;
                     }
-            float ol=0.f,orr=0.f;
+            float ol=0.f,orr=0.f,ml=0.f,mr=0.f;
             const float inject=.78f-.22f*a;
             for(uint32_t i=0;i<8;i++)
             {
                 const float sl=(i&4)?-1.f:1.f,sr=(i&1)?-1.f:1.f;
                 lines[i][pos]=norm*(inject*(sl*il+sr*ir)+decay*m[i]);
+                ml+=sl*v[i];mr+=sr*v[i];
                 ol+=((i&2)?-1.f:1.f)*v[i];
                 orr+=(((i^(i>>1))&1)?-1.f:1.f)*v[i];
             }
@@ -168,6 +170,15 @@ struct av_mimeo_versio
             const float level=norm*(.95f-.10f*a);
             out_next={{knee(.25f*smear_next[0]+level*ol+.23f*harmonic*pitched[0],.88f),
                        knee(.25f*smear_next[1]+level*orr+.23f*harmonic*pitched[1],.88f)}};
+            // Independent, stronger wet monitor. Matched stereo projections
+            // recover energy that the original orthogonal output taps reject.
+            // None of this extra gain feeds the delay or the shimmer tank.
+            const float sh_monitor=unit((a-.12f)/.88f);
+            const float shimmer_monitor=sh_monitor*sh_monitor*(3.f-2.f*sh_monitor);
+            presence_next={{
+                .34f*smear_next[0]+norm*(.80f*ml+.60f*ol)+.75f*shimmer_monitor*pitched[0],
+                .34f*smear_next[1]+norm*(.80f*mr+.60f*orr)+.75f*shimmer_monitor*pitched[1]
+            }};
         }
         stereo tick(stereo x,float a,float color)
         {
@@ -175,11 +186,13 @@ struct av_mimeo_versio
             if(!half)
             {
                 input_prev=x;half=true;
+                presence={{lerp(presence_prev[0],presence_next[0],.5f),lerp(presence_prev[1],presence_next[1],.5f)}};
                 smear={{lerp(smear_prev[0],smear_next[0],.5f),lerp(smear_prev[1],smear_next[1],.5f)}};
                 return {{lerp(out_prev[0],out_next[0],.5f),lerp(out_prev[1],out_next[1],.5f)}};
             }
             half=false;
             out_prev=out_next;smear_prev=smear_next;smear=smear_prev;
+            presence_prev=presence_next;presence=presence_prev;
             tank({{.5f*(x[0]+input_prev[0]),.5f*(x[1]+input_prev[1])}},a,color);
             return out_prev;
         }
@@ -190,6 +203,7 @@ struct av_mimeo_versio
             pos=valid=0;lp.fill(0.f);
             for(uint32_t i=0;i<8;i++)phase[i]=float(i)*.125f;
             half=false;input_prev=out_prev=out_next=smear_prev=smear_next=smear={};
+            presence_prev=presence_next=presence={};
         }
     };
     halo_network* halo=nullptr;
@@ -390,7 +404,10 @@ struct av_mimeo_versio
         const float spread=halo_v*halo_v;
         const float reinject=.28f*spread;
         const float late=.12f*spread;
-        const float amount=halo_v*(1.12f-.17f*halo_v);
+        // Faster wet onset and +8.9 dB nominal monitor gain; the extra
+        // gain is outside all feedback loops and soft-limited before mixing.
+        const float amount=halo_v*(2.f-halo_v);
+        const float wet_gain=2.8f;
         stereo out{};
         for(uint32_t c=0;c<2;c++)
         {
@@ -398,7 +415,8 @@ struct av_mimeo_versio
             const float tail=knee(diffuse[c],.88f);
             const float loop=(1.f-reinject-late)*colored[c]+reinject*early+late*tail;
             history[write][c]=knee(in[c]+fb*loop,knee_v);
-            const float effected=lerp(colored[c],tail,amount);
+            const float audible_halo=knee(wet_gain*halo->presence[c],.84f);
+            const float effected=lerp(colored[c],audible_halo,amount);
             out[c]=std::clamp(lerp(in[c],effected,mix_v),-.99999f,.99999f);
         }
         if(++write==size)write=0;
