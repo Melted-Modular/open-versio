@@ -7,279 +7,286 @@
 #include "versio_out.h"
 #include <numerus/color.h>
 
+// Mimeo Versio v4. Independent implementation of the public Mimeophon
+// functional specification, not a copy of Make Noise's proprietary DSP.
 namespace versio
 {
 template <uint32_t frame_count>
 struct av_mimeo_versio
 {
-    constexpr static uint32_t FRAME_COUNT = frame_count;
-    constexpr static bool BLOCK = false;
-    constexpr static numerus::color color0 = numerus::color::black();
-    constexpr static numerus::color color1 = numerus::color::black();
-    constexpr static numerus::color color2 = numerus::color::black();
-    constexpr static numerus::color color3 = numerus::color::black();
-    using stereo = std::array<float, 2>;
-
-    struct controls
-    {
-        float mix=.5f, repeats=.25f, zone=0.0f, rate=.5f;
-        float halo=0.0f, color=.5f, skew=.5f;
-        int32_t playback=1, character=1, tempo_fps=0;
-        bool freeze_gate=false;
-        constexpr controls() = default;
-        constexpr controls(const versio_inp& in)
-            : mix(in.k1), repeats(in.k2), zone(in.k3), rate(in.k4),
-              halo(in.k5), color(in.k6), skew(in.k7), playback(in.sw1),
-              character(in.sw2), tempo_fps(in.tempo_fps), freeze_gate(in.jack_gate) {}
-    };
-    using ctl_t=controls;
-
+    static constexpr uint32_t FRAME_COUNT=frame_count;
+    static constexpr bool BLOCK=false;
+    static constexpr numerus::color color0=numerus::color::black();
+    static constexpr numerus::color color1=numerus::color::black();
+    static constexpr numerus::color color2=numerus::color::black();
+    static constexpr numerus::color color3=numerus::color::black();
+    using stereo=std::array<float,2>;
+    using ctl_t=versio_inp;
     static constexpr std::array<numerus::color,8> zone_colors={{
         {232,75,60},{241,139,54},{230,212,72},{131,198,91},
         {40,189,160},{50,152,212},{104,107,216},{189,101,201}
     }};
-    static constexpr std::array<float,8> zone_seconds={{
-        .007f,.021f,.053f,.138f,.340f,.840f,1.700f,3.450f
+    static constexpr std::array<float,8> lo={{
+        .001275f,.0204f,.0816f,.1632f,.3264f,.6528f,1.3056f,2.6112f
     }};
-    // Tap-tempo multipliers: short zones divide the beat; long zones extend it.
-    static constexpr std::array<float,8> tempo_ratios={{
-        .125f,.25f,.5f,1.0f,1.5f,2.0f,3.0f,4.0f
+    static constexpr std::array<float,8> hi={{
+        .0204f,.0816f,.3264f,.6528f,1.3056f,2.6112f,5.2224f,41.7792f
     }};
-
-    // Four parallel feedback combs followed by two all-pass stages per side.
-    // These are deliberately much longer than the previous tiny diffuser taps.
-    struct reverb_channel
+    static constexpr std::array<float,13> beats={{
+        2.f,1.75f,5.f/3.f,1.5f,4.f/3.f,1.25f,1.f,.8f,.75f,2.f/3.f,.6f,4.f/7.f,.5f
+    }};
+    static float unit(float x) {return std::clamp(x,0.f,1.f);}
+    static float lerp(float a,float b,float t){return a+(b-a)*t;}
+    // Nonexpansive soft knee: unity small-signal gain in all character modes.
+    static float knee(float x,float k)
     {
-        static constexpr uint32_t comb_size=2048U;
-        static constexpr uint32_t ap_size=512U;
-        std::array<std::array<float,comb_size>,4> comb{};
-        std::array<std::array<float,ap_size>,2> allpass{};
-        std::array<uint32_t,4> ci{};
-        std::array<uint32_t,2> ai{};
-        static constexpr std::array<uint32_t,4> comb_len={{1301U,1423U,1559U,1789U}};
-        static constexpr std::array<uint32_t,2> ap_len={{331U,479U}};
-        float process(float x,float amount)
+        const float a=std::fabs(x);
+        if(a<=k)return x;
+        const float h=1.f-k,d=a-k,y=k+h*d/(h+d);
+        return x<0.f?-y:y;
+    }
+    struct diffuser
+    {
+        std::array<float,1024> mem{};
+        uint32_t pos=0;
+        float tick(float x,uint32_t n)
         {
-            const float fb=.48f+amount*.24f;
-            float sum=0.0f;
-            for(uint32_t n=0;n<4U;++n)
-            {
-                const float y=comb[n][ci[n]];
-                comb[n][ci[n]]=x+y*fb;
-                ci[n]=(ci[n]+1U==comb_len[n])?0U:ci[n]+1U;
-                sum+=y*.25f;
-            }
-            float y=sum;
-            const float g=.32f+amount*.10f;
-            for(uint32_t n=0;n<2U;++n)
-            {
-                const float z=allpass[n][ai[n]];
-                const float v=y+z*g;
-                allpass[n][ai[n]]=y-z*g;
-                ai[n]=(ai[n]+1U==ap_len[n])?0U:ai[n]+1U;
-                y=z-g*v;
-            }
+            constexpr float g=.55f;
+            const float z=mem[pos],y=z-g*x;
+            mem[pos]=x+g*y;
+            if(++pos>=n)pos=0;
             return y;
+        }
+    };
+    // Two input diffusers per channel, four mutually coupled, damped delay
+    // lines. Orthogonal feedback matrix, gain strictly below unity.
+    struct halo_network
+    {
+        std::array<diffuser,4> ap{};
+        std::array<std::array<float,4096>,4> lines{};
+        std::array<uint32_t,4> pos{};
+        std::array<float,4> lp{};
+        static constexpr std::array<uint32_t,4> lengths={{1493,2081,2957,3911}};
+        stereo tick(stereo x,float a)
+        {
+            const float l=ap[1].tick(ap[0].tick(x[0],293),701);
+            const float r=ap[3].tick(ap[2].tick(x[1],419),983);
+            const std::array<float,4> injection={{.35f*l,.35f*r,-.35f*r,.35f*l}};
+            std::array<float,4> v{};
+            float sum=0.f;
+            const float damp=.20f-.10f*a,gain=.55f+.37f*a;
+            for(uint32_t i=0;i<4;i++)
+            {
+                v[i]=lines[i][pos[i]];
+                lp[i]+=damp*(v[i]-lp[i]);
+                sum+=lp[i];
+            }
+            for(uint32_t i=0;i<4;i++)
+            {
+                lines[i][pos[i]]=injection[i]+gain*(lp[i]-.5f*sum);
+                if(++pos[i]>=lengths[i])pos[i]=0;
+            }
+            return {{.5f*(v[0]+v[1]-v[2]+v[3]),.5f*(v[0]-v[1]+v[2]+v[3])}};
         }
         void clear()
         {
-            for(auto& a:comb) a.fill(0.0f);
-            for(auto& a:allpass) a.fill(0.0f);
-            ci.fill(0U); ai.fill(0U);
+            for(auto& d:ap){d.mem.fill(0.f);d.pos=0;}
+            for(auto& l:lines)l.fill(0.f);
+            pos.fill(0);lp.fill(0.f);
         }
     };
-
-    stereo* buffer=nullptr;
-    uint32_t size=0U,write=0U;
-    float sample_rate=96000.0f;
-    float delay_samples=24000.0f,old_delay=24000.0f,target_delay=24000.0f;
-    float zone_fade=1.0f,rate_phase=0.0f,rate_ratio=1.0f;
-    float mix_value=.5f,repeats_value=.25f,feedback=.35f;
-    float color_value=.5f,halo_value=0.0f,skew_value=.5f;
-    float mix_target=.5f,repeats_target=.25f,color_target=.5f;
-    float halo_target=0.0f,skew_target=.5f,rate_target=1.0f;
-    float tone_l=0.0f,tone_r=0.0f;
-    float drive_value=1.0f;
-    int32_t character_state=1;
-    bool reverse_state=false,alternate_state=false,alternate_reverse=false;
-    bool freeze_state=false;
-    float alternate_countdown=0.0f;
-    reverb_channel verb_l{},verb_r{};
-
+    halo_network* halo=nullptr;
+    stereo* history=nullptr;
+    uint32_t size=0,write=0,valid=0;
+    float sr=96000.f,maxdelay=1.f,alpha=0.f,fade_step=0.f;
+    volatile bool clear_requested=false;
+    struct reader
+    {
+        stereo d{{128.f,128.f}},goal{{128.f,128.f}},phase{{0.f,0.f}};
+        int zone=-1;
+        bool reverse=false,sync=false;
+    };
+    reader current{},next{};
+    bool initialized=false,fading=false,alternating=false,alternate_reverse=false;
+    int previous_playback=-1,zone=0;
+    float fade=0.f,alternate_left=0.f;
+    float mix_t=.5f,rep_t=0.f,halo_t=0.f,knee_t=.94f;
+    float mix_v=.5f,rep_v=0.f,halo_v=0.f,knee_v=.94f;
+    float lpcoef_t=.5f,lpcoef=.5f;
+    stereo low{{0.f,0.f}},dc{{0.f,0.f}},prev{{0.f,0.f}};
     template<class alloc_t>
     void set_frame_rate(float fps,alloc_t* alloc)
     {
-        sample_rate=fps;
-        size=static_cast<uint32_t>(6.2f*fps)+8U;
-        alloc->alloc_array_init(size,&buffer,"mimeo_versio_delay");
-        delay_samples=old_delay=target_delay=fps*.25f;
-        clear_memory();
+        sr=fps;
+        // A single shared 43s stereo history exposes old sound in every zone.
+        // 33.0 MB at 96kHz, within the board's documented 64 MiB SDRAM.
+        size=static_cast<uint32_t>(43.f*sr)+16;
+        alloc->alloc_array_init(size,&history,"mimeo_nested_history");
+        alloc->alloc_array_init(1,&halo,"mimeo_halo_fdn");
+        maxdelay=static_cast<float>(size-4);
+        alpha=1.f/(.012f*sr);
+        fade_step=1.f/(.012f*sr);
+        clear_requested=true;
     }
-
-    static constexpr float clamp01(float x)
-    { return x<0.0f?0.0f:(x>1.0f?1.0f:x); }
-
-    static float wrap_position(float p,float length)
+    void clear_memory(){clear_requested=true;}
+    void reset()
     {
-        while(p<0.0f) p+=length;
-        while(p>=length) p-=length;
-        return p;
+        write=valid=0;
+        low.fill(0.f);dc.fill(0.f);prev.fill(0.f);
+        if(halo)halo->clear();
+        initialized=fading=false;fade=0.f;
+        alternate_left=0.f;alternate_reverse=false;
     }
-
-    static float soft_clip(float x,float drive)
+    float tap(float delay,uint32_t ch) const
     {
-        const float v=x*drive,v2=v*v;
-        return std::clamp(v*(27.0f+v2)/(27.0f+9.0f*v2),-1.0f,1.0f);
+        delay=std::clamp(delay,4.f,maxdelay);
+        const uint32_t whole=static_cast<uint32_t>(delay);
+        // Until enough audio has been recorded, avoid revealing stale memory.
+        if(whole+1>valid)return 0.f;
+        const uint32_t a=write>=whole?write-whole:size-(whole-write);
+        const uint32_t b=a==0?size-1:a-1;
+        return lerp(history[a][ch],history[b][ch],delay-static_cast<float>(whole));
     }
-
-    float read_delay(float delay,uint32_t channel,bool reverse) const
+    float read(reader& h,uint32_t ch)
     {
-        const float p=wrap_position(static_cast<float>(write)-delay,static_cast<float>(size));
-        const uint32_t a=static_cast<uint32_t>(p);
-        const uint32_t b=reverse?((a==0U)?size-1U:a-1U):((a+1U==size)?0U:a+1U);
-        const float f=p-static_cast<float>(a);
-        return buffer[a][channel]+(buffer[b][channel]-buffer[a][channel])*f;
+        const float delta=h.goal[ch]-h.d[ch];
+        h.d[ch]+=std::clamp(delta*.002f,-.65f,.65f);
+        const float d=h.d[ch];
+        if(!h.reverse)return tap(d,ch);
+        // Overlapping triangular-window reverse grains. Delay increases at
+        // two samples per sample, so the actual read pointer moves backwards.
+        const float g=std::min(std::min(d*.5f,sr*.30f),std::min(d-4.f,maxdelay-d));
+        if(g<8.f)return tap(d,ch);
+        float p=h.phase[ch],q=p+.5f;
+        if(q>=1.f)q-=1.f;
+        const float w=1.f-std::fabs(2.f*p-1.f);
+        const float y=lerp(tap(d-g+2.f*g*q,ch),tap(d-g+2.f*g*p,ch),w);
+        p+=1.f/g;if(p>=1.f)p-=1.f;
+        h.phase[ch]=p;
+        return y;
     }
-
-    void clear_memory()
+    float free_delay(int z,float rate) const
     {
-        if(buffer!=nullptr) std::fill(buffer,buffer+size,stereo{});
-        write=0U; rate_phase=0.0f; zone_fade=1.0f;
-        tone_l=tone_r=0.0f; alternate_countdown=0.0f;
-        alternate_reverse=false; verb_l.clear(); verb_r.clear();
+        return sr*hi[z]*std::exp2(-unit(rate)*((z==0||z==7)?4.f:2.f));
     }
-
-    constexpr versio_out control(const controls& ctl)
+    float clock_delay(int z,float rate,float period) const
     {
-        const float zp=clamp01(ctl.zone)*7.0f;
-        const uint32_t zi=static_cast<uint32_t>(zp);
-        const uint32_t zn=zi<7U?zi+1U:7U;
-        const uint32_t led_zone=static_cast<uint32_t>(std::min(7.0f,zp+.5f));
-        float new_delay=zone_seconds[zi]+(zone_seconds[zn]-zone_seconds[zi])*(zp-static_cast<float>(zi));
-        if(ctl.tempo_fps>0)
+        // tempo_fps already contains frames, NOT seconds.
+        // Anchor the clock in the closest free-running zone.
+        const float sec=period/sr;
+        int anchor=0;
+        float best=100.f;
+        for(int i=0;i<8;i++)
         {
-            // tempo_fps is the tapped beat period in audio frames. ZONE selects
-            // a musical division/multiple, rather than clamping the beat to a
-            // narrow time window that made tap tempo appear ineffective.
-            new_delay=static_cast<float>(ctl.tempo_fps)*tempo_ratios[led_zone];
+            const float e=std::fabs(std::log2(sec/std::sqrt(lo[i]*hi[i])));
+            if(e<best){best=e;anchor=i;}
         }
-        new_delay=std::clamp(new_delay*sample_rate,2.0f,static_cast<float>(size-4U));
-        if(std::fabs(new_delay-target_delay)>1.0f)
+        static constexpr std::array<int,8> octave={{0,2,4,5,6,7,8,9}};
+        const int idx=std::clamp(static_cast<int>(unit(rate)*12.f+.5f),0,12);
+        float d=period*beats[idx]*std::exp2(static_cast<float>(octave[z]-octave[anchor]));
+        while(d>maxdelay)d*=.5f;
+        return std::clamp(d,4.f,maxdelay);
+    }
+    versio_out control(const versio_inp& ctl)
+    {
+        if(clear_requested){clear_requested=false;reset();}
+        const float zpos=unit(ctl.k3)*8.f;
+        const int candidate=std::min(7,static_cast<int>(zpos));
+        if(!initialized || (candidate>zone && zpos>float(zone+1)+.035f)
+                        || (candidate<zone && zpos<float(zone)-.035f))zone=candidate;
+        mix_t=unit(ctl.k1);rep_t=unit(ctl.k2);halo_t=unit(ctl.k5);
+        knee_t=ctl.sw2==0?.94f:(ctl.sw2==1?.72f:.48f);
+        const float fc=180.f*std::exp2(unit(ctl.k6)*7.55f);
+        lpcoef_t=1.f-std::exp(-6.2831853f*fc/sr);
+        const float rate=unit(ctl.k4),skew=(unit(ctl.k7)-.5f)*.60f;
+        const bool sync=ctl.tempo_fps>0;
+        const bool alt=ctl.sw1==2;
+        if(ctl.sw1!=previous_playback)
         {
-            old_delay=delay_samples;
-            target_delay=new_delay;
-            zone_fade=0.0f;
-            rate_phase=0.0f;
+            alternate_reverse=false;alternate_left=0.f;
+            previous_playback=ctl.sw1;
         }
-
-        mix_target=clamp01(ctl.mix);
-        repeats_target=clamp01(ctl.repeats);
-        color_target=clamp01(ctl.color);
-        halo_target=clamp01(ctl.halo);
-        skew_target=clamp01(ctl.skew);
-        // Left is slower, centre is nominal, right is faster.
-        rate_target=std::exp2((.5f-clamp01(ctl.rate))*.65f);
-
-        character_state=ctl.character<0?0:(ctl.character>2?2:static_cast<int32_t>(ctl.character));
-        if(character_state==0) { feedback=.08f+repeats_target*.62f; drive_value=1.0f; }
-        else if(character_state==1) { feedback=.10f+repeats_target*.66f; drive_value=1.25f; }
-        else { feedback=.12f+repeats_target*.70f; drive_value=1.8f; }
-
-        reverse_state=ctl.playback==0;
-        alternate_state=ctl.playback==2;
-        freeze_state=ctl.freeze_gate;
-        if(alternate_state && alternate_countdown<=0.0f)
-            alternate_countdown=std::max(target_delay,sample_rate*.12f);
-
-        const numerus::color led=zone_colors[led_zone];
+        alternating=alt;
+        reader target{};
+        target.zone=zone;target.sync=sync;
+        target.reverse=alt?alternate_reverse:ctl.sw1==0;
+        for(uint32_t c=0;c<2;c++)
+        {
+            const float r=unit(rate+(c==0?skew:-skew));
+            const float d=sync?clock_delay(zone,r,float(ctl.tempo_fps)):free_delay(zone,r);
+            target.d[c]=target.goal[c]=std::clamp(d,4.f,maxdelay);
+        }
+        if(!initialized){current=target;initialized=true;}
+        // Never restart an active crossfade on every control block.
+        // After completion, immediately adopt the latest requested destination.
+        if(!fading)
+        {
+            bool jump=current.zone!=target.zone||current.reverse!=target.reverse||current.sync!=target.sync;
+            for(uint32_t c=0;c<2;c++)
+            {
+                const float delta=std::fabs(target.d[c]-current.d[c]);
+                if(sync && delta>std::max(3.f,current.d[c]*.002f))jump=true;
+                if(!sync && delta>std::max(sr*.012f,current.d[c]*.12f))jump=true;
+            }
+            if(jump){next=target;fade=0.f;fading=true;}
+            else if(!sync)current.goal=target.goal;
+        }
+        if(alternating&&alternate_left<=0.f)
+            alternate_left=std::max(sr*.025f,.5f*(target.d[0]+target.d[1]));
+        const auto led=zone_colors[zone];
         return {led,led,led,led};
     }
-
     stereo operator()(stereo in)
     {
-        if(buffer==nullptr || size<8U) return in;
-        const float max_delay=static_cast<float>(size-4U);
-        // Smooth continuous controls over a few milliseconds to avoid zipper
-        // noise and transient overloads while keeping the panel responsive.
-        const float smooth=std::min(1.0f,1.0f/(sample_rate*.006f));
-        mix_value+=(mix_target-mix_value)*smooth;
-        repeats_value+=(repeats_target-repeats_value)*smooth;
-        color_value+=(color_target-color_value)*smooth;
-        halo_value+=(halo_target-halo_value)*smooth;
-        skew_value+=(skew_target-skew_value)*smooth;
-        rate_ratio+=(rate_target-rate_ratio)*smooth;
-        const float skew=(skew_value-.5f)*.012f*sample_rate;
-        const bool reverse=alternate_state?alternate_reverse:reverse_state;
-
-        if(zone_fade<1.0f)
-            zone_fade=std::min(1.0f,zone_fade+1.0f/(sample_rate*.035f));
-        delay_samples=target_delay;
-        const float rate_offset=rate_phase;
-        const float d_new=std::clamp(target_delay+rate_offset,2.0f,max_delay);
-        const float d_old=std::clamp(old_delay+rate_offset,2.0f,max_delay);
-
-        const float l0=read_delay(d_old+skew*.5f,0U,reverse);
-        const float r0=read_delay(d_old-skew*.5f,1U,reverse);
-        const float l1=read_delay(d_new+skew*.5f,0U,reverse);
-        const float r1=read_delay(d_new-skew*.5f,1U,reverse);
-        const float wet_l=l0+(l1-l0)*zone_fade;
-        const float wet_r=r0+(r1-r0)*zone_fade;
-
-        const float cutoff=.025f+color_value*.90f;
-        tone_l+=(wet_l-tone_l)*cutoff;
-        tone_r+=(wet_r-tone_r)*cutoff;
-        const float rv_l=verb_l.process(tone_l,halo_value);
-        const float rv_r=verb_r.process(tone_r,halo_value);
-        const float diffuse_mix=halo_value;
-        const float shaped_l=tone_l*(1.0f-diffuse_mix)+rv_l*diffuse_mix;
-        const float shaped_r=tone_r*(1.0f-diffuse_mix)+rv_r*diffuse_mix;
-        const float cross=halo_value*.18f;
-        const float fb_l=shaped_l*(1.0f-cross)+shaped_r*cross;
-        const float fb_r=shaped_r*(1.0f-cross)+shaped_l*cross;
-
-        const float fb=freeze_state?.9997f:feedback;
-        float wl=(freeze_state?0.0f:in[0])+fb_l*fb;
-        float wr=(freeze_state?0.0f:in[1])+fb_r*fb;
-        if(character_state==1)
+        if(!initialized||!history||!halo)return in;
+        mix_v+=alpha*(mix_t-mix_v);
+        rep_v+=alpha*(rep_t-rep_v);
+        halo_v+=alpha*(halo_t-halo_v);
+        knee_v+=alpha*(knee_t-knee_v);
+        lpcoef+=alpha*(lpcoef_t-lpcoef);
+        stereo wet{};
+        for(uint32_t c=0;c<2;c++)
         {
-            wl=soft_clip(wl,drive_value);
-            wr=soft_clip(wr,drive_value);
+            const float a=read(current,c);
+            wet[c]=fading?lerp(a,read(next,c),fade):a;
         }
-        else if(character_state==2)
+        if(fading)
         {
-            wl=soft_clip(wl,drive_value);
-            wr=soft_clip(wr,drive_value);
-            wl=std::tanh(wl*1.7f);
-            wr=std::tanh(wr*1.7f);
+            fade+=fade_step;
+            if(fade>=1.f){current=next;fading=false;fade=0.f;}
         }
-        buffer[write]={std::clamp(wl,-1.0f,1.0f),std::clamp(wr,-1.0f,1.0f)};
-        const stereo out={{in[0]+(shaped_l-in[0])*mix_value,
-                           in[1]+(shaped_r-in[1])*mix_value}};
-
-        write=(write+1U==size)?0U:write+1U;
-        rate_phase+=rate_ratio-1.0f;
-        const float phase_limit=std::max(2.0f,target_delay*.45f);
-        rate_phase=std::clamp(rate_phase,-phase_limit,phase_limit);
-
-        if(alternate_state)
+        // Cumulative COLOR; the loop is stable in all switch positions.
+        // REPEATS at minimum is a single echo, at maximum near-infinite.
+        const float fb=.997f*rep_v*(2.f-rep_v);
+        stereo colored{};
+        for(uint32_t c=0;c<2;c++)
         {
-            alternate_countdown-=1.0f;
-            if(alternate_countdown<=0.0f)
-            {
-                alternate_reverse=!alternate_reverse;
-                alternate_countdown=std::max(target_delay,sample_rate*.12f);
-                rate_phase=0.0f;
-            }
+            low[c]+=lpcoef*(wet[c]-low[c]);
+            const float hp=low[c]-prev[c]+.9993f*dc[c];
+            prev[c]=low[c];dc[c]=hp;
+            colored[c]=hp;
+            history[write][c]=knee(in[c]+fb*hp,knee_v);
         }
-        else
+        if(++write==size)write=0;
+        if(valid<size)++valid;
+        // HALO is driven by the echoes rather than the dry input, with its
+        // own bounded decay; it cannot destabilize the main feedback loop.
+        const stereo diffuse=halo->tick(colored,halo_v);
+        const float amount=.78f*halo_v;
+        stereo out{};
+        for(uint32_t c=0;c<2;c++)
         {
-            alternate_reverse=false;
-            alternate_countdown=std::max(target_delay,sample_rate*.12f);
+            const float effected=lerp(colored[c],knee(diffuse[c],.88f),amount);
+            out[c]=std::clamp(lerp(in[c],effected,mix_v),-.99999f,.99999f);
+        }
+        if(alternating)
+        {
+            alternate_left-=1.f;
+            if(alternate_left<=0.f)alternate_reverse=!alternate_reverse;
         }
         return out;
     }
-
-    constexpr void finish() {}
-    constexpr void print() {}
+    constexpr void finish(){}
+    constexpr void print(){}
 };
 }
