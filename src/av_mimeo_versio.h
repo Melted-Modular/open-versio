@@ -8,7 +8,7 @@
 #include "versio_out.h"
 #include <numerus/color.h>
 
-// Mimeo Versio v4. Independent implementation of the public Mimeophon
+// Mimeo Versio v5. Independent implementation of the public Mimeophon
 // functional specification, not a copy of Make Noise's proprietary DSP.
 namespace versio
 {
@@ -46,54 +46,105 @@ struct av_mimeo_versio
         const float h=1.f-k,d=a-k,y=k+h*d/(h+d);
         return x<0.f?-y:y;
     }
+    // V5 HALO: dense stereo diffusion with a slowly decorrelating tail.
+    // The tank runs at 48 kHz, while the original delay remains at 96 kHz.
     struct diffuser
     {
         std::array<float,1024> mem{};
-        uint32_t pos=0;
+        uint32_t pos=0,valid=0;
         float tick(float x,uint32_t n)
         {
-            constexpr float g=.55f;
-            const float z=mem[pos],y=z-g*x;
+            constexpr float g=.63f;
+            const float z=valid>=n?mem[pos]:0.f;
+            const float y=z-g*x;
             mem[pos]=x+g*y;
             if(++pos>=n)pos=0;
+            if(valid<n)++valid;
             return y;
         }
+        void clear(){pos=valid=0;}
     };
-    // Two input diffusers per channel, four mutually coupled, damped delay
-    // lines. Orthogonal feedback matrix, gain strictly below unity.
     struct halo_network
     {
-        std::array<diffuser,4> ap{};
-        std::array<std::array<float,4096>,4> lines{};
-        std::array<uint32_t,4> pos{};
-        std::array<float,4> lp{};
-        static constexpr std::array<uint32_t,4> lengths={{1493,2081,2957,3911}};
-        stereo tick(stereo x,float a)
+        static constexpr uint32_t capacity=5120;
+        std::array<diffuser,8> ap{};
+        std::array<std::array<float,capacity>,8> lines{};
+        std::array<float,8> lp{},phase{};
+        uint32_t pos=0,valid=0;
+        bool half=false;
+        stereo input_prev{},out_prev{},out_next{},smear_prev{},smear_next{},smear{};
+        static constexpr std::array<uint32_t,8> lengths={{1709,2039,2381,2683,3121,3557,4001,4783}};
+        static constexpr std::array<float,8> speeds={{.0000031f,.0000043f,.0000057f,.0000071f,.0000047f,.0000061f,.0000037f,.0000083f}};
+        static constexpr std::array<float,8> depths={{7.f,13.f,9.f,17.f,11.f,19.f,14.f,21.f}};
+        static constexpr float norm=.35355339059f;
+        void tank(stereo x,float a,float color)
         {
-            const float l=ap[1].tick(ap[0].tick(x[0],293),701);
-            const float r=ap[3].tick(ap[2].tick(x[1],419),983);
-            const std::array<float,4> injection={{.35f*l,.35f*r,-.35f*r,.35f*l}};
-            std::array<float,4> v{};
-            float sum=0.f;
-            const float damp=.20f-.10f*a,gain=.55f+.37f*a;
-            for(uint32_t i=0;i<4;i++)
+            const float l=ap[3].tick(ap[2].tick(ap[1].tick(ap[0].tick(x[0],113),197),347),601);
+            const float r=ap[7].tick(ap[6].tick(ap[5].tick(ap[4].tick(x[1],137),239),401),683);
+            smear_next={{.86f*l+.14f*r,.86f*r+.14f*l}};
+            std::array<float,8> v{};
+            // Slow, sub-millisecond decorrelation prevents stationary ringing.
+            // Fixed delay lengths and no pitch modulation of the main echoes.
+            const float damp=.08f+.42f*color;
+            const float decay=.52f+.445f*a;
+            for(uint32_t i=0;i<8;i++)
             {
-                v[i]=lines[i][pos[i]];
-                lp[i]+=damp*(v[i]-lp[i]);
-                sum+=lp[i];
+                phase[i]+=speeds[i];if(phase[i]>=1.f)phase[i]-=1.f;
+                const float tri=1.f-4.f*std::fabs(phase[i]-.5f);
+                const float d=float(lengths[i])+depths[i]*tri;
+                const uint32_t n=uint32_t(d);
+                float y=0.f;
+                if(valid>n)
+                {
+                    const uint32_t j=pos>=n?pos-n:capacity-(n-pos);
+                    const uint32_t k=j==0?capacity-1:j-1;
+                    y=lerp(lines[i][j],lines[i][k],d-float(n));
+                }
+                v[i]=y;lp[i]+=damp*(y-lp[i]);
             }
-            for(uint32_t i=0;i<4;i++)
+            // Normalized Walsh-Hadamard scattering, energy-preserving.
+            std::array<float,8> m=lp;
+            for(uint32_t stride=1;stride<8;stride*=2)
+                for(uint32_t j=0;j<8;j+=2*stride)
+                    for(uint32_t k=0;k<stride;k++)
+                    {
+                        const float u=m[j+k],w=m[j+k+stride];
+                        m[j+k]=u+w;m[j+k+stride]=u-w;
+                    }
+            float ol=0.f,orr=0.f;
+            const float inject=.70f-.25f*a;
+            for(uint32_t i=0;i<8;i++)
             {
-                lines[i][pos[i]]=injection[i]+gain*(lp[i]-.5f*sum);
-                if(++pos[i]>=lengths[i])pos[i]=0;
+                const float sl=(i&4)?-1.f:1.f,sr=(i&1)?-1.f:1.f;
+                lines[i][pos]=norm*(inject*(sl*l+sr*r)+decay*m[i]);
+                ol+=((i&2)?-1.f:1.f)*v[i];
+                orr+=(((i^(i>>1))&1)?-1.f:1.f)*v[i];
             }
-            return {{.5f*(v[0]+v[1]-v[2]+v[3]),.5f*(v[0]-v[1]+v[2]+v[3])}};
+            if(++pos==capacity)pos=0;
+            if(valid<capacity)++valid;
+            const float level=norm*(.85f-.25f*a);
+            out_next={{.23f*smear_next[0]+level*ol,.23f*smear_next[1]+level*orr}};
+        }
+        stereo tick(stereo x,float a,float color)
+        {
+            // Average adjacent input samples, interpolate output at 96 kHz.
+            if(!half)
+            {
+                input_prev=x;half=true;
+                smear={{lerp(smear_prev[0],smear_next[0],.5f),lerp(smear_prev[1],smear_next[1],.5f)}};
+                return {{lerp(out_prev[0],out_next[0],.5f),lerp(out_prev[1],out_next[1],.5f)}};
+            }
+            half=false;
+            out_prev=out_next;smear_prev=smear_next;smear=smear_prev;
+            tank({{.5f*(x[0]+input_prev[0]),.5f*(x[1]+input_prev[1])}},a,color);
+            return out_prev;
         }
         void clear()
         {
-            for(auto& d:ap){d.mem.fill(0.f);d.pos=0;}
-            for(auto& l:lines)l.fill(0.f);
-            pos.fill(0);lp.fill(0.f);
+            for(auto& d:ap)d.clear();
+            pos=valid=0;lp.fill(0.f);
+            for(uint32_t i=0;i<8;i++)phase[i]=float(i)*.125f;
+            half=false;input_prev=out_prev=out_next=smear_prev=smear_next=smear={};
         }
     };
     halo_network* halo=nullptr;
@@ -267,20 +318,27 @@ struct av_mimeo_versio
             const float hp=low[c]-prev[c]+.9993f*dc[c];
             prev[c]=low[c];dc[c]=hp;
             colored[c]=hp;
-            history[write][c]=knee(in[c]+fb*hp,knee_v);
         }
-        if(++write==size)write=0;
-        if(valid<size)++valid;
-        // HALO is driven by the echoes rather than the dry input, with its
-        // own bounded decay; it cannot destabilize the main feedback loop.
-        const stereo diffuse=halo->tick(colored,halo_v);
-        const float amount=.78f*halo_v;
+        const stereo diffuse=halo->tick(colored,halo_v,lpcoef);
+        // Keep the V4 repeat path exactly when HALO is zero. At higher
+        // settings progressively re-inject the stereo diffusion and a small,
+        // bounded fraction of the late tail, so later echoes become clouds.
+        const float spread=halo_v*halo_v;
+        const float reinject=.28f*spread;
+        const float late=.12f*spread;
+        const float amount=halo_v*(.62f+.30f*halo_v);
         stereo out{};
         for(uint32_t c=0;c<2;c++)
         {
-            const float effected=lerp(colored[c],knee(diffuse[c],.88f),amount);
+            const float early=knee(halo->smear[c],.88f);
+            const float tail=knee(diffuse[c],.88f);
+            const float loop=(1.f-reinject-late)*colored[c]+reinject*early+late*tail;
+            history[write][c]=knee(in[c]+fb*loop,knee_v);
+            const float effected=lerp(colored[c],tail,amount);
             out[c]=std::clamp(lerp(in[c],effected,mix_v),-.99999f,.99999f);
         }
+        if(++write==size)write=0;
+        if(valid<size)++valid;
         if(alternating)
         {
             alternate_left-=1.f;
